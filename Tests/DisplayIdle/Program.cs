@@ -3,22 +3,25 @@ using System.Runtime.InteropServices;
 using Microsoft.Win32;
 using PersonalTools;
 
-// --probe reads every monitor's power mode. --live [seconds] really turns the MO32U24 pair off and on,
-// so tell the user before running it.
+// --probe reads every monitor's power mode (how the app reads it, and the raw reply). --live [seconds]
+// [monitor names or device paths] really turns those monitors (the MO32U24 pair when none is named) off
+// and on, so tell the user before running it.
 if (args.Contains("--probe"))
 {
     var ddc = new DisplayDdc();
     var all = ddc.List();
     foreach (var m in all)
-        Console.WriteLine($"{m.Label} | {DisplayIdleController.Describe(m, all.FirstOrDefault(x => x.Primary))} | D6={(m.Internal ? "-" : ddc.Read(m.Id)?.ToString() ?? "응답 없음")} | {m.Id}");
+        Console.WriteLine($"{m.Label} | {DisplayIdleController.Describe(m, all.FirstOrDefault(x => x.Primary))} | D6={(m.Internal ? "-" : $"{ddc.Read(m.Id)} ({ddc.ReadRaw(m.Id)?.ToString() ?? "응답 없음"})")} | {m.Id}");
     return;
 }
 if (args.Contains("--live"))
 {
-    int seconds = args.SkipWhile(a => a != "--live").Skip(1).Select(a => int.TryParse(a, out int s) ? s : 0).FirstOrDefault(s => s > 0);
+    var rest = args.SkipWhile(a => a != "--live").Skip(1).ToArray();
+    int seconds = rest.Select(a => int.TryParse(a, out int s) ? s : 0).FirstOrDefault(s => s > 0);
     if (seconds == 0) seconds = 5;
+    var names = rest.Where(a => !int.TryParse(a, out _)).ToArray();
     var ddc = new DisplayDdc();
-    var targets = ddc.List().Where(new DisplayIdleSettings().Selects).ToArray();
+    var targets = ddc.List().Where(new DisplayIdleSettings(Monitors: names.Length > 0 ? names : null).Selects).ToArray();
     string Layout() => string.Join(" ", new HdrDisplay().Read().Select(m => m.Name).OrderBy(n => n));
     string before = Layout();
     Console.WriteLine($"targets: {string.Join(", ", targets.Select(t => t.Label))}, layout: {before}");
@@ -32,7 +35,7 @@ if (args.Contains("--live"))
     Parallel.ForEach(targets, t =>
     {
         ddc.Set(t.Id, true);
-        while (ddc.Read(t.Id) != 1 && wake.ElapsedMilliseconds < 8000) Thread.Sleep(250);
+        while (ddc.Read(t.Id) is not (PanelPower.On or PanelPower.Unknown) && wake.ElapsedMilliseconds < 15000) Thread.Sleep(250);
         Console.WriteLine($"{clock.ElapsedMilliseconds,6} ms {t.Label} on after {wake.ElapsedMilliseconds} ms, D6={ddc.Read(t.Id)}");
     });
     Console.WriteLine($"layout after unchanged: {Layout() == before}");
@@ -48,14 +51,19 @@ var lower = new DisplayInfo(@"\\?\DISPLAY#GBT3219#5&2eb3797f&0&UID8448" + Guid, 
 var upper = new DisplayInfo(@"\\?\DISPLAY#GBT3219#5&2eb3797f&0&UID8452" + Guid, "MO32U24", "MO32U24 · 3", 10, false, 0, -1440, 2560, 1440);
 var side = new DisplayInfo(@"\\?\DISPLAY#COS3150#5&2eb3797f&0&UID8454" + Guid, "32RTX950", "32RTX950", 10, false, -1440, -1961, 1440, 2560);
 var laptop = new DisplayInfo(@"\\?\DISPLAY#BOE0D5B#4&36b9ac&0&UID8388688" + Guid, "NE18NZ2", "내장 디스플레이", 0x80000000, false, 2560, -1440, 1920, 1200);
+// The other desk on 2026-11-26: a Samsung LC32G7xT as the primary and a BenQ EW3270ZL above it, both DisplayPort.
+var samsung = new DisplayInfo(@"\\?\DISPLAY#SAM705A#5&2eb3797f&0&UID8746" + Guid, "LC32G7xT", "LC32G7xT", 10, true, 0, 0, 2560, 1440);
+var benq = new DisplayInfo(@"\\?\DISPLAY#BNQ7945#5&2eb3797f&0&UID8747" + Guid, "BenQ EW3270ZL", "BenQ EW3270ZL", 10, false, -7, -1440, 2560, 1440);
+DisplayInfo[] desk = [samsung, benq, laptop with { X = 2560, Y = 1 }];
+var deskSettings = new DisplayIdleSettings(Monitors: [samsung.Id, benq.Id]);
 // The on switch of each test lives under this key; removed when the tests end.
 const string TestKeys = @"Software\PersonalTools\DisplayIdleTests";
-(DisplayIdleController, Displays, Input, DisplayIdleFiles) Make(Action<Displays>? setup = null, DisplayIdleSettings? settings = null, bool on = true)
+(DisplayIdleController, Displays, Input, DisplayIdleFiles) Make(Action<Displays>? setup = null, DisplayIdleSettings? settings = null, bool on = true, DisplayInfo[]? layout = null)
 {
     string id = System.Guid.NewGuid().ToString("N");
     var files = new DisplayIdleFiles(Path.Combine(Path.GetTempPath(), "PersonalToolsDisplayIdleTests", id), $@"{TestKeys}\{id}");
     files.SaveSettings((settings ?? new()) with { Enabled = on });
-    var displays = new Displays([upper, lower, side, laptop]);
+    var displays = new Displays(layout ?? [upper, lower, side, laptop]);
     setup?.Invoke(displays);
     var input = new Input();
     return (new DisplayIdleController(displays, input, files, _ => { }), displays, input, files);
@@ -144,6 +152,79 @@ Test("panel that keeps coming back is checked less often, a quiet check resets t
     c.Tick(Minute + 32_000); Check(Offs() == 3, "20 s check");
     c.Tick(Minute + 72_000); c.Tick(Minute + 82_000); Check(Offs() == 3, "quiet checks");
     d.Power[lower.Id] = 1; c.Tick(Minute + 92_000); Check(Offs() == 4, "interval not reset");
+});
+Test("power answers: MCCS values, silence, and replies that are not a power mode", () =>
+{
+    Check(DisplayDdc.Classify(1, true) == PanelPower.On && DisplayDdc.Classify(2, true) == PanelPower.Off
+        && DisplayDdc.Classify(4, true) == PanelPower.Off && DisplayDdc.Classify(5, true) == PanelPower.Off, "MCCS values");
+    Check(DisplayDdc.Classify(null, true) == PanelPower.NoAnswer && DisplayDdc.Classify(null, false) == PanelPower.NoAnswer, "silence");
+    Check(DisplayDdc.Classify(0, true) == PanelPower.Unknown && DisplayDdc.Classify(100, true) == PanelPower.Unknown, "not a power mode");
+    Check(DisplayDdc.Classify(0, false) == PanelPower.On && DisplayDdc.Classify(4, false) == PanelPower.On, "LC32G7xT: any answer is lit");
+    Check(DisplayDdc.ModelOf(samsung.Id) is { OffValue: 4, ReportsPower: false }, "LC32G7xT model");
+    Check(DisplayDdc.ModelOf(benq.Id) is { OffValue: 5, ReportsPower: true } && DisplayDdc.ModelOf(lower.Id) is { OffValue: 5, ReportsPower: true }
+        && DisplayDdc.ModelOf("not a device path") is { OffValue: 5, ReportsPower: true }, "other models");
+});
+Test("LC32G7xT: its answer while lit no longer reads as already off", () =>
+{
+    // 2026-11-26: the main monitor answered D6 with 0/0 while lit, so every idle minute logged
+    // "LC32G7xT 이미 꺼짐" and only the BenQ went dark.
+    var (c, d, i, f) = Make(x => x.Reply[samsung.Id] = 0, deskSettings, layout: desk);
+    c.Tick(Minute);
+    Check(c.Dark && d.Power[samsung.Id] == 4 && d.Power[benq.Id] == 4, "not both off");
+    Check(d.Writes.Contains(samsung.Id + ":4") && d.Writes.Contains(benq.Id + ":5"), "off values: " + string.Join(", ", d.Writes));
+    Check(c.Snapshot.Recent[0].Text == "입력 없음 1분 → 2대 끔", "event: " + c.Snapshot.Recent[0].Text);
+    int writes = d.Writes.Count;
+    // Silent while off: neither the 2-s check nor the later ones take that for lit.
+    c.Tick(Minute + 2_000); c.Tick(Minute + 12_000); c.Tick(Minute + 22_000);
+    Check(c.Dark && d.Writes.Count == writes, "silence taken for lit: " + string.Join(", ", d.Writes.Skip(writes)));
+    c.Refresh(); c.Tick(Minute + 22_100);
+    Check(c.Snapshot.Monitors.Single(m => m.Id == samsung.Id).Responding == true, "page warns about a panel that is silent because it is off");
+    i.Last = Minute + 30_000; c.Tick(Minute + 30_001);
+    Check(!c.Dark && d.Power[samsung.Id] == 1 && d.Power[benq.Id] == 1, "not woken");
+    string log = File.ReadAllText(f.LogPath);
+    Check(log.Contains("LC32G7xT 켬(") && !log.Contains("확인 실패") && !log.Contains("이미 꺼짐"), "log: " + log);
+});
+Test("LC32G7xT: lit again while dark is turned off again, a slow wake gets the on command again", () =>
+{
+    var (c, d, i, f) = Make(x => x.Reply[samsung.Id] = 100, deskSettings, layout: desk);
+    c.Tick(Minute); c.Tick(Minute + 2_000);
+    d.Power[samsung.Id] = 1;
+    c.Tick(Minute + 12_000);
+    Check(c.Dark && d.Power[samsung.Id] == 4 && d.Writes.Count(w => w == samsung.Id + ":4") == 2, "not turned off again");
+    Check(File.ReadAllText(f.LogPath).Contains("LC32G7xT 다시 켜져 다시 끔: 성공"), "not logged");
+    d.IgnoreOn[samsung.Id] = 1;
+    i.Last = 2 * Minute; c.Tick(2 * Minute + 1);
+    Check(!c.Dark && d.Power[samsung.Id] == 1 && d.Writes.Count(w => w == samsung.Id + ":1") == 2, "no second on command");
+    Check(File.ReadAllText(f.LogPath).Contains("2회"), "retry not logged");
+});
+Test("LC32G7xT: one on command is enough although it stays silent about 5.4 s while waking", () =>
+{
+    // About 14 reads of ~0.4 s: past the usual 3 s, inside the LC32G7xT's longer wait.
+    var (c, d, i, f) = Make(x => x.SlowWake[samsung.Id] = 14, deskSettings, layout: desk);
+    c.Tick(Minute);
+    i.Last = Minute + 1; c.Tick(Minute + 2);
+    Check(!c.Dark && d.Power[samsung.Id] == 1 && d.Writes.Count(w => w == samsung.Id + ":1") == 1, "sent D6=1 again while it was waking");
+    string log = File.ReadAllText(f.LogPath);
+    Check(log.Contains("LC32G7xT 켬(") && !log.Contains("회)") && !log.Contains("확인 실패"), "log: " + log);
+});
+Test("LC32G7xT: silent when the idle minute ends is skipped and stays off", () =>
+{
+    var (c, d, i, _) = Make(x => x.Power[samsung.Id] = null, deskSettings, layout: desk);
+    c.Tick(Minute);
+    Check(c.Dark && !d.Writes.Contains(samsung.Id + ":4") && d.Power[benq.Id] == 4, "silent panel written");
+    i.Last = Minute + 1; c.Tick(Minute + 2);
+    Check(!d.Writes.Contains(samsung.Id + ":1"), "silent panel turned on");
+});
+Test("a reply that is not a power mode counts as lit when turning off and waking, and is left alone while dark", () =>
+{
+    var (c, d, i, f) = Make(x => x.Reply[upper.Id] = 0);
+    c.Tick(Minute);
+    Check(c.Dark && d.Power[upper.Id] == 4 && d.Power[lower.Id] == 4, "skipped as already off");
+    d.Power[upper.Id] = 1; c.Tick(Minute + 2_000); c.Tick(Minute + 12_000);
+    Check(d.Writes.Count(w => w == upper.Id + ":5") == 1, "kept sending off to a panel whose state it cannot read");
+    d.Power[upper.Id] = 4;
+    i.Last = 2 * Minute; c.Tick(2 * Minute + 1);
+    Check(!c.Dark && d.Writes.Count(w => w == upper.Id + ":1") == 1 && !File.ReadAllText(f.LogPath).Contains("확인 실패"), "waited for a 1 it never reads");
 });
 Test("settings file: longer timeout, other monitors, but not the on switch", () =>
 {
@@ -293,21 +374,39 @@ Test("real input clock and monitor list are sane", () =>
 Registry.CurrentUser.DeleteSubKeyTree(TestKeys, false);
 Console.WriteLine($"{passed} passed");
 
+// Power holds each panel's real state (1 lit, 4 off, null silent). Reply overrides what a lit panel
+// answers to D6, and the model's quirks come from DisplayDdc, as on the real monitors. SlowWake: reads
+// that stay silent after an on command (the LC32G7xT takes about 5.4 s, some 14 reads).
 sealed class Displays(DisplayInfo[] monitors) : IDisplayPowerControl
 {
     public readonly Dictionary<string, uint?> Power = monitors.Where(m => !m.Internal).ToDictionary(m => m.Id, _ => (uint?)1);
-    public readonly Dictionary<string, int> IgnoreOn = [], IgnoreOff = [];
+    public readonly Dictionary<string, uint> Reply = [];
+    public readonly Dictionary<string, int> IgnoreOn = [], IgnoreOff = [], SlowWake = [];
+    private readonly Dictionary<string, int> waking = [];
     public readonly List<string> Writes = [];
     public DisplayInfo[] List() => monitors;
-    public uint? Read(string id) { lock (this) return Power.GetValueOrDefault(id); }
+    public int WakeWait(string id) => DisplayDdc.ModelOf(id).WakeWait;
+    public PanelPower Read(string id)
+    {
+        lock (this)
+        {
+            var model = DisplayDdc.ModelOf(id);
+            if (waking.TryGetValue(id, out int silent) && silent > 0) { waking[id] = silent - 1; return PanelPower.NoAnswer; }
+            uint? power = Power.GetValueOrDefault(id);
+            // The LC32G7xT goes silent while off.
+            uint? reply = power is null || (!model.ReportsPower && power != 1) ? null : power == 1 && Reply.TryGetValue(id, out uint r) ? r : power;
+            return DisplayDdc.Classify(reply, model.ReportsPower);
+        }
+    }
     public bool Set(string id, bool on)
     {
         lock (this)
         {
-            Writes.Add($"{id}:{(on ? 1 : 5)}");
+            Writes.Add($"{id}:{(on ? 1 : DisplayDdc.ModelOf(id).OffValue)}");
             if (Power.GetValueOrDefault(id) is null) return false;
             var ignore = on ? IgnoreOn : IgnoreOff;
             if (ignore.TryGetValue(id, out int left) && left > 0) { ignore[id] = left - 1; return true; }
+            if (on && Power[id] != 1 && SlowWake.TryGetValue(id, out int reads)) waking[id] = reads;
             Power[id] = on ? 1u : 4u;
             return true;
         }

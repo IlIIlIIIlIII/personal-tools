@@ -13,12 +13,17 @@ internal sealed record DisplayInfo(string Id, string Name, string Label, uint Te
     public bool Internal => Technology is 0x80000000u or 11 or 13;
 }
 
+// What a monitor's answer to the power mode question (VCP D6) says about its panel. Unknown: it
+// answered with a value that is not a power mode, so whether the panel is lit cannot be told.
+internal enum PanelPower { NoAnswer, On, Off, Unknown }
+
 internal interface IDisplayPowerControl
 {
     DisplayInfo[] List();
-    // MCCS power mode (VCP D6): 1 on, 4 off; null when the monitor did not answer.
-    uint? Read(string id);
+    PanelPower Read(string id);
     bool Set(string id, bool on);
+    // After D6=1, how long to keep reading before sending it again, counting only the pauses between reads.
+    int WakeWait(string id);
 }
 
 // Switches the panel itself over DDC/CI. Windows keeps the display attached and keeps rendering
@@ -29,6 +34,35 @@ internal sealed class DisplayDdc : IDisplayPowerControl
 {
     private const byte PowerMode = 0xD6;
     private const uint On = 1, Off = 5;
+    // How a model takes the off command, answers the power mode question and how long it takes to wake.
+    internal sealed record PowerModel(uint OffValue, bool ReportsPower, int WakeWait = 3000);
+    private static readonly PowerModel Standard = new(Off, ReportsPower: true);
+    // Models that differ, by the EDID id in the device path (\\?\DISPLAY#SAM705A#...).
+    // Samsung LC32G7xT (Odyssey G7 32", DisplayPort, 2026-11-26): ignores D6=5 although its capabilities
+    // list it, and turns the panel off with D6=4; from then on it does not answer DDC/CI at all until
+    // D6=1, which lights it again and brings the answers back about 5.4 s later. While lit its D6 reply
+    // is not a power mode but whatever it answered last (0/0, 100/100 after a brightness read, 255 and
+    // the value written after a write), so for this model an answer means lit and silence means off.
+    // Its reads take about 0.15 s, so 6 s of pauses is about 9 s of waiting, past the 5.4 s, before a
+    // second D6=1 goes out.
+    private static readonly Dictionary<string, PowerModel> Models = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["SAM705A"] = new(OffValue: 4, ReportsPower: false, WakeWait: 6000),
+    };
+    internal static PowerModel ModelOf(string id)
+    {
+        var parts = id.Split('#');
+        return parts.Length > 1 && Models.TryGetValue(parts[1], out var model) ? model : Standard;
+    }
+    // MCCS D6: 1 on; 2 standby, 3 suspend, 4 off, 5 off as with the power button.
+    internal static PanelPower Classify(uint? reply, bool reportsPower) => reply switch
+    {
+        null => PanelPower.NoAnswer,
+        _ when !reportsPower => PanelPower.On,
+        1 => PanelPower.On,
+        >= 2 and <= 5 => PanelPower.Off,
+        _ => PanelPower.Unknown,
+    };
 
     public DisplayInfo[] List()
     {
@@ -39,9 +73,12 @@ internal sealed class DisplayDdc : IDisplayPowerControl
             m.Internal ? "내장 디스플레이" : repeated.Contains(m.Name) ? $"{m.Name} · {m.Source + 1}" : m.Name,
             m.Technology, m.Primary, m.Bounds.Left, m.Bounds.Top, m.Bounds.Right - m.Bounds.Left, m.Bounds.Bottom - m.Bounds.Top)).ToArray();
     }
-    public uint? Read(string id) =>
+    public PanelPower Read(string id) => Classify(ReadRaw(id), ModelOf(id).ReportsPower);
+    // The D6 reply as the monitor sent it; null when it did not answer.
+    internal uint? ReadRaw(string id) =>
         WithMonitor(id, handle => GetVCPFeatureAndVCPFeatureReply(handle, PowerMode, out _, out uint value, out _) ? value : (uint?)null, null);
-    public bool Set(string id, bool on) => WithMonitor(id, handle => SetVCPFeature(handle, PowerMode, on ? On : Off), false);
+    public bool Set(string id, bool on) => WithMonitor(id, handle => SetVCPFeature(handle, PowerMode, on ? On : ModelOf(id).OffValue), false);
+    public int WakeWait(string id) => ModelOf(id).WakeWait;
 
     private sealed record Monitor(nint Handle, string Id, string Name, uint Technology, uint Source, bool Primary, Rect Bounds)
     {

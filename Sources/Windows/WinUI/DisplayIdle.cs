@@ -259,7 +259,13 @@ internal sealed class DisplayIdleController : IDisposable
         return kept.Concat(chosen).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
-    private void Probe() => Parallel.ForEach(SafeList().Where(m => !m.Internal), m => responding[m.Id] = ReadPower(m.Id) is not null);
+    // A panel this app turned off can be silent on purpose (the LC32G7xT stops answering until it is
+    // lit again), so it keeps the answer it gave before.
+    private void Probe()
+    {
+        var darkIds = dark.Select(d => d.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Parallel.ForEach(SafeList().Where(m => !m.Internal && !darkIds.Contains(m.Id)), m => responding[m.Id] = ReadPower(m.Id) != PanelPower.NoAnswer);
+    }
 
     private void Darken(long now, bool manual)
     {
@@ -272,10 +278,11 @@ internal sealed class DisplayIdleController : IDisposable
         Parallel.ForEach(displays.List().Where(settings.Selects), target =>
         {
             // Only panels that are on now: one the user switched off by hand must not come back on later.
-            uint? power = ReadPower(target.Id);
-            responding[target.Id] = power is not null;
-            if (power is null) skipped.Add($"{target.Label} 응답 없음");
-            else if (power != 1) skipped.Add($"{target.Label} 이미 꺼짐");
+            // A monitor that cannot tell (Unknown) is answering, so it is treated as on.
+            var power = ReadPower(target.Id);
+            responding[target.Id] = power != PanelPower.NoAnswer;
+            if (power == PanelPower.NoAnswer) skipped.Add($"{target.Label} 응답 없음");
+            else if (power == PanelPower.Off) skipped.Add($"{target.Label} 이미 꺼짐");
             else if (displays.Set(target.Id, false)) turnedOff.Add(new(target.Id, target.Label));
             else skipped.Add($"{target.Label} 끄기 실패");
         });
@@ -292,11 +299,13 @@ internal sealed class DisplayIdleController : IDisposable
     // The first check, two seconds after the off command, catches a panel that ignored it (some do
     // while their menu is open). The later ones catch a panel that turned itself back on: both
     // MO32U24s did about an hour after D6=5 (2026-10-25..27, the HDMI one re-plugging itself in
-    // Windows) and stayed lit until the next input while the page still said 꺼짐.
+    // Windows) and stayed lit until the next input while the page still said 꺼짐. One read each: a
+    // missed answer is caught by the next check, and silence is how the LC32G7xT stays while off.
+    // A monitor whose answer is Unknown cannot be told apart lit or dark, so it is left alone.
     private void Watch(long now)
     {
         var lit = new ConcurrentBag<(DisplayTarget Target, bool Off)>();
-        Parallel.ForEach(dark, target => { if (ReadPower(target.Id) == 1) lit.Add((target, displays.Set(target.Id, false))); });
+        Parallel.ForEach(dark, target => { if (displays.Read(target.Id) == PanelPower.On) lit.Add((target, displays.Set(target.Id, false))); });
         var found = lit.OrderBy(l => l.Target.Name).ToList();
         foreach (var (target, off) in found) files.Log($"{target.Name} {(verified ? "다시 켜져" : "꺼지지 않아")} 다시 끔: {(off ? "성공" : "실패")}");
         if (verified && found.Count > 0)
@@ -352,21 +361,23 @@ internal sealed class DisplayIdleController : IDisposable
     {
         try { files.SaveDark([]); } catch (Exception e) { files.Log("상태 지우기 실패: " + e.Message); }
     }
+    // Unknown counts as lit: such a monitor never reads 1, and it answers again only once awake.
+    // The wait is per model: the LC32G7xT stays silent about 5.4 s after D6=1, longer than the usual 3 s.
     private bool WaitForOn(string id)
     {
-        for (int i = 0; i < 12; i++)
+        for (int waited = 0, limit = displays.WakeWait(id); waited < limit; waited += 250)
         {
-            if (displays.Read(id) == 1) return true;
+            if (displays.Read(id) is PanelPower.On or PanelPower.Unknown) return true;
             sleep(250);
         }
         return false;
     }
-    private uint? ReadPower(string id)
+    private PanelPower ReadPower(string id)
     {
         for (int attempt = 0; ; attempt++)
         {
             var value = displays.Read(id);
-            if (value is not null || attempt == 2) return value;
+            if (value != PanelPower.NoAnswer || attempt == 2) return value;
             sleep(50);
         }
     }

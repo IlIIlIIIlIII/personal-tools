@@ -1,6 +1,6 @@
 # 화면 자동 끄기 (DDC/CI)
 
-키보드·마우스·터치·펜·XInput 게임패드 입력이 1분 동안 없으면 MO32U24 두 대의 패널을 끄고,
+키보드·마우스·터치·펜·XInput 게임패드 입력이 1분 동안 없으면 고른 모니터(기본은 MO32U24 두 대)의 패널을 끄고,
 다음 입력에서 다시 켭니다. Windows의 "화면 끄기"를 쓰지 않고 모니터에 DDC/CI 전원 명령
 (MCCS VCP `D6`)을 보내므로 Windows는 모니터가 계속 연결되고 켜진 것으로 봅니다.
 창 배치, 렌더링, HDR 상태, 실행 중인 프로그램은 바뀌지 않습니다. 영상 재생이나 게임이
@@ -8,10 +8,15 @@ Windows에 "화면 켜 둠"을 요청해도 입력이 없으면 끕니다(2026-1
 
 - 코드: `Sources/Windows/WinUI/DisplayIdle.cs`(타이머·상태·로그), `DisplayDdc.cs`(DDC/CI),
   `IdleInput.cs`(`GetLastInputInfo` + XInput 폴링). 켜진 동안 250 ms, 꺼진 동안 100 ms 간격으로 확인합니다.
-- 끄기 직전 `D6`을 읽어 켜져 있는(1) 모니터만 끄고, 그 모니터만 다시 켭니다. 버튼으로 직접 끈 모니터는 켜지지 않습니다.
-- 켤 때는 `D6=1`을 보낸 뒤 1이 읽힐 때까지 최대 3초씩 기다리며 두 번 더 보냅니다. 끈 뒤 2초에 다시 읽어 켜져 있으면 한 번 더 끕니다.
+- 끄기 직전 `D6`을 읽어 켜져 있는 모니터만 끄고, 그 모니터만 다시 켭니다. 꺼져 있다고 답하거나(2–5) 응답하지 않는 모니터는
+  건너뛰므로 버튼으로 직접 끈 모니터는 켜지지 않습니다. 전원 값이 아닌 값(0, 100 등)으로 답하는 모니터는 켜진 것으로 보고 끕니다.
+- 켤 때는 `D6=1`을 보낸 뒤 켜졌다고 읽힐 때까지 최대 3초씩 기다리며 두 번 더 보냅니다(전원 값이 아닌 값으로 답하면 켜진 것으로 봅니다).
+  끈 뒤 2초에 다시 읽어 켜져 있으면 한 번 더 끕니다.
 - 꺼진 동안에도 10초마다 `D6`을 읽어, 입력 없이 다시 켜진 모니터는 다시 끄고 로그(`다시 켜져 다시 끔`)와 최근 동작(`다시 켜짐 → … 끔`)에 남깁니다.
   같은 모니터가 연달아 다시 켜지면 확인 간격을 20초, 40초 … 최대 10분까지 늘리고, 꺼진 채 확인되면 10초로 돌아갑니다.
+  전원 값이 아닌 값으로 답하는 모니터는 켜졌는지 알 수 없어 다시 끄지 않습니다.
+- 표준과 다르게 동작하는 모델은 `DisplayDdc.Models`에 EDID ID(장치 경로의 `DISPLAY#SAM705A#`)로 둡니다. 지금은 LC32G7xT 하나이며,
+  `D6=4`로 끄고 DDC/CI에 응답하면 켜짐, 응답하지 않으면 꺼짐으로 봅니다(아래 측정).
 - 앱 종료, Windows 종료·로그아웃(숨은 최상위 창의 `WM_ENDSESSION`) 때 끈 모니터를 켭니다.
   강제 종료로 꺼진 채 남으면 `dark.json`에 남은 목록을 다음 실행 때 켭니다.
 - 파일: `%LOCALAPPDATA%\PersonalTools\DisplayIdle\` — `settings.json`(없으면 기본값, 5초마다 변경 확인),
@@ -56,12 +61,29 @@ DDC/CI 응답 여부는 페이지를 열 때와 끌 때만 확인하며, 고른 
   `CallNtPowerInformation(SystemExecutionState)`로 관리자 권한 없이 보이지만, 사용자 결정에 따라 쓰지 않습니다.
 - XInput 빈 슬롯 확인은 호출당 약 16 µs입니다.
 
+## 측정 (2026-11-26, 다른 책상)
+
+| 모니터 | 연결 | DDC/CI `D6` 허용 값 | 결과 |
+| --- | --- | --- | --- |
+| Samsung LC32G7xT (SAM705A, 주 모니터) | DisplayPort | 01 04 05 | `D6=5` 무시, `D6=4`로 끄기·켜기 정상 |
+| BenQ EW3270ZL (BNQ7945, 위) | DisplayPort | 01 05 | 끄기·켜기 정상, 켜는 데 약 6.5초(`D6=1` 두 번) |
+
+- 주 모니터가 꺼지지 않던 원인: LC32G7xT는 켜져 있어도 `D6` 읽기에 전원 값이 아닌 값을 돌려줍니다. 처음엔 0/0(현재/최대),
+  밝기(`10`)를 읽은 뒤엔 100/100, 쓰기 직후엔 255/쓴 값(255/5, 255/1)처럼 직전에 보낸 응답이 그대로 옵니다. 예전 코드는 1이 아니면 꺼진 것으로 보고
+  `LC32G7xT 이미 꺼짐`만 남긴 채 끄기 명령을 보내지 않았습니다.
+- 능력 문자열에는 `D6(01 04 05)`가 있지만 `D6=5`는 받아도 화면이 그대로였습니다(사용자 확인). `D6=4`는 패널을 끄고, 그때부터
+  `D6`·밝기 읽기가 모두 실패합니다(`0xC0262589`). `D6=1`을 보내면 켜지고, 약 5.4초 뒤부터 다시 응답합니다.
+  그래서 이 모델은 `D6=1`을 다시 보내기 전에 보통 모델(읽기 사이 쉬는 시간 3초)보다 긴 6초(읽는 시간까지 약 9초)를 기다립니다.
+- 꺼진 8초 동안 `EnumDisplayMonitors` 개수(3)와 주 모니터 좌표 `(0,0)-(2560,1440)`는 그대로였습니다. 한 시간 넘게 꺼 둔 뒤에도
+  `D6=1`로 켜지는지는 아직 보지 못했습니다.
+
 ## 검증
 
 ```powershell
-dotnet run --project Tests\DisplayIdle\DisplayIdleTests.csproj -c Release            # 가짜 모니터로 상태 전환 등 25개
-dotnet run --project Tests\DisplayIdle\DisplayIdleTests.csproj -c Release -- --probe  # 대상 모니터 D6 읽기만
-dotnet run --project Tests\DisplayIdle\DisplayIdleTests.csproj -c Release -- --live 5 # 실제로 5초 끄고 켬, 사용자에게 먼저 알림
+dotnet run --project Tests\DisplayIdle\DisplayIdleTests.csproj -c Release            # 가짜 모니터로 상태 전환 등 32개
+dotnet run --project Tests\DisplayIdle\DisplayIdleTests.csproj -c Release -- --probe  # 모든 모니터 D6 읽기만(앱의 판단과 원시 값)
+dotnet run --project Tests\DisplayIdle\DisplayIdleTests.csproj -c Release -- --live 5 # MO32U24 두 대를 실제로 5초 끄고 켬, 사용자에게 먼저 알림
+dotnet run --project Tests\DisplayIdle\DisplayIdleTests.csproj -c Release -- --live 5 LC32G7xT # 이름이나 장치 경로로 고른 모니터만
 ```
 
 OLED 패널은 꺼질 때 자체 픽셀 리프레시를 돌릴 수 있고, 그동안은 입력이 있어도 모니터가 늦게 켜질 수 있습니다.
