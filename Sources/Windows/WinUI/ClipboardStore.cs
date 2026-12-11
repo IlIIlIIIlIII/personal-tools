@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -66,7 +67,7 @@ public sealed class ClipboardStore
 {
     private readonly SemaphoreSlim gate = new(1);
     private ClipEntry[] entries = [];
-    private string? lastHash;
+    private string? lastHash, lastImageSignature;
     private ClipboardCatalog catalog = new([], new());
     private readonly ConcurrentDictionary<string, string> formats = new();
     public IReadOnlyList<ClipCategory> Categories => catalog.Categories;
@@ -200,6 +201,53 @@ public sealed class ClipboardStore
         finally { gate.Release(); }
         Changed?.Invoke();
     }
+    private string? LoadImageSignature(ClipEntry? entry)
+    {
+        if (entry is not { Kind: "Image", Attachments.Length: > 0 }) return null;
+        try { return PngPixelSignature(File.ReadAllBytes(PayloadPath(entry, entry.Attachments[0]))); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException) { return null; }
+    }
+    // Hashes only the image-defining PNG chunks so ancillary metadata (such as pHYs DPI)
+    // cannot defeat duplicate suppression against legacy or differently-tagged copies.
+    internal static string? PngPixelSignature(ReadOnlySpan<byte> data)
+    {
+        ReadOnlySpan<byte> header = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        if (data.Length < 33 || !data[..8].SequenceEqual(header)) return null;
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        bool hasIhdr = false, hasIdat = false, inIdat = false;
+        Span<byte> lenBytes = stackalloc byte[4];
+        int offset = 8;
+        while (offset <= data.Length - 12)
+        {
+            uint length = BinaryPrimitives.ReadUInt32BigEndian(data.Slice(offset, 4));
+            if (length > int.MaxValue || (long)offset + 12 + length > data.Length) return null;
+            var type = data.Slice(offset + 4, 4);
+            var payload = data.Slice(offset + 8, (int)length);
+            offset += 12 + (int)length;
+            if (type.SequenceEqual("IHDR"u8))
+            {
+                if (hasIhdr || length != 13) return null;
+                hasIhdr = true; inIdat = false;
+                hash.AppendData(type); hash.AppendData(payload);
+            }
+            else if (type.SequenceEqual("PLTE"u8) || type.SequenceEqual("tRNS"u8))
+            {
+                inIdat = false;
+                BinaryPrimitives.WriteUInt32BigEndian(lenBytes, length);
+                hash.AppendData(type); hash.AppendData(lenBytes); hash.AppendData(payload);
+            }
+            else if (type.SequenceEqual("IDAT"u8))
+            {
+                if (!inIdat) { hash.AppendData(type); inIdat = true; }
+                hasIdat = true;
+                hash.AppendData(payload);
+            }
+            else if (type.SequenceEqual("IEND"u8))
+                return hasIhdr && hasIdat && length == 0 ? Convert.ToHexString(hash.GetHashAndReset()) : null;
+            else inIdat = false;
+        }
+        return null;
+    }
     public async Task LoadAsync(CancellationToken token = default)
     {
         await gate.WaitAsync(token);
@@ -232,6 +280,7 @@ public sealed class ClipboardStore
             }
             entries = loaded.OrderByDescending(x => x.CreatedAt).ToArray();
             lastHash = entries.FirstOrDefault()?.ContentHash;
+            lastImageSignature = LoadImageSignature(entries.FirstOrDefault());
             formats.Clear();
             catalog = new([], new());
             string categoriesPath = SafePath(Root, "categories.json");
@@ -313,7 +362,8 @@ public sealed class ClipboardStore
                 default: throw new ArgumentException("지원하지 않는 클립보드 형식입니다.");
             }
             var contentHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(capture.Kind + "\n" + string.Join("\n", attachments.Select(x => x.OriginalName + ":" + x.Sha256)))));
-            if (contentHash == lastHash) return null;
+            var imageSignature = capture.Kind == "Image" ? PngPixelSignature(capture.Image!) : null;
+            if (contentHash == lastHash || (imageSignature is not null && imageSignature == lastImageSignature)) return null;
             var item = new ClipEntry(id, capture.Kind, created, capture.SourceApp, preview[..Math.Min(preview.Length, 240)], contentHash, relative, attachments.ToArray(),
                 ContentFormat: capture.Kind == "Text" ? ClassifyText(capture.Text!) : capture.Kind, SourcePath: capture.SourcePath);
             await File.WriteAllTextAsync(Path.Combine(staging, "metadata.json"), JsonSerializer.Serialize(item, Json), token);
@@ -326,7 +376,7 @@ public sealed class ClipboardStore
             Directory.CreateDirectory(Path.GetDirectoryName(destinationDirectory)!);
             token.ThrowIfCancellationRequested();
             Directory.Move(staging, destinationDirectory); staging = null;
-            entries = [item, .. entries]; lastHash = contentHash;
+            entries = [item, .. entries]; lastHash = contentHash; lastImageSignature = imageSignature;
             Changed?.Invoke();
             return item;
         }
@@ -363,7 +413,7 @@ public sealed class ClipboardStore
             string path = SafePath(Root, Path.Combine(current.RelativeDirectory, "metadata.json"));
             await File.WriteAllTextAsync(path + ".tmp", JsonSerializer.Serialize(updated, Json));
             File.Move(path + ".tmp", path, true);
-            entries = [updated, .. entries.Where(x => x.Id != entry.Id)]; lastHash = updated.ContentHash;
+            entries = [updated, .. entries.Where(x => x.Id != entry.Id)]; lastHash = updated.ContentHash; lastImageSignature = LoadImageSignature(updated);
         }
         finally { gate.Release(); }
         Changed?.Invoke();
@@ -399,7 +449,7 @@ public sealed class ClipboardStore
             foreach (var child in Directory.EnumerateFileSystemEntries(path, "*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0 }))
                 SafePath(Root, Path.GetRelativePath(Root, child));
             Directory.Delete(path, true);
-            entries = entries.Where(x => x.Id != entry.Id).ToArray(); lastHash = null;
+            entries = entries.Where(x => x.Id != entry.Id).ToArray(); lastHash = null; lastImageSignature = null;
             formats.TryRemove(entry.Id, out _);
             if (catalog.Memberships.ContainsKey(entry.Id))
                 await WriteCatalogAsync(catalog with { Memberships = catalog.Memberships.Where(x => x.Key != entry.Id).ToDictionary(x => x.Key, x => x.Value) });

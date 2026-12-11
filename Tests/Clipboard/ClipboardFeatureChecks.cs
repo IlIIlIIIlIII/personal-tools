@@ -78,6 +78,87 @@ internal static class ClipboardFeatureChecks
         check(ClipboardPanelBounds.AtBottom(0, 0, 1920, 1080, 0).Height == 304, "invalid DPI uses 96 default");
         check(ClipboardPanelBounds.AtBottom(-2560, -500, 2560, 1400, 144, floating: true) == new ClipboardPanelBounds(-2542, 426, 2524, 456), "floating acrylic margin scales on negative-origin display");
         check(ClipboardPanelBounds.AtBottom(0, 0, 800, 300, 192, floating: true) == new ClipboardPanelBounds(24, 24, 752, 252), "floating panel stays inside short work area");
+
+        // Consecutive image captures that differ only in PNG pHYs (DPI) or chunk splitting must deduplicate.
+        byte[] basePng = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=");
+        byte[] altPng = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==");
+        byte[] png144 = WithPngPhys(basePng, 5669, 5669);
+        byte[] png96 = WithPngPhys(basePng, 3779, 3779);
+        byte[] png96012 = WithPngPhys(basePng, 3780, 3780);
+        byte[] pngSplitIdat = SplitFirstIdat(png96);
+        string? sig = ClipboardStore.PngPixelSignature(png144);
+        check(sig is not null && sig == ClipboardStore.PngPixelSignature(png96) && sig == ClipboardStore.PngPixelSignature(png96012) && sig == ClipboardStore.PngPixelSignature(pngSplitIdat),
+            "PNG pixel signature ignores pHYs DPI and IDAT chunk splitting");
+        check(ClipboardStore.PngPixelSignature(altPng) is { } altSig && altSig != sig, "different PNG pixels produce distinct signatures");
+        check(ClipboardStore.PngPixelSignature([1, 2, 3]) is null && ClipboardStore.PngPixelSignature(basePng[..20]) is null, "non-PNG or truncated data yields null pixel signature");
+        var dedupStore = new ClipboardStore(new ClipboardSettings { ArchivePath = Path.Combine(root, "png-dedup") });
+        await dedupStore.LoadAsync();
+        var firstPng = (await dedupStore.SaveAsync(new("Image", "SnippingTool.exe", Image: png144)))!;
+        check(await dedupStore.SaveAsync(new("Image", "SnippingTool.exe", Image: png96)) is null, "consecutive PNG differing only in 144 vs 96 DPI is suppressed");
+        check(await dedupStore.SaveAsync(new("Image", "SnippingTool.exe", Image: png96012)) is null, "consecutive PNG differing by 1 px/m DPI is suppressed");
+        var reloadedDedup = new ClipboardStore(dedupStore.Settings); await reloadedDedup.LoadAsync();
+        check(await reloadedDedup.SaveAsync(new("Image", "SnippingTool.exe", Image: png96)) is null, "PNG DPI deduplication survives restart");
+        var differentPng = (await reloadedDedup.SaveAsync(new("Image", "SnippingTool.exe", Image: altPng)))!;
+        check(differentPng.Id != firstPng.Id && reloadedDedup.Entries.Count == 2, "distinct PNG image is still recorded");
+        await reloadedDedup.TouchAsync(firstPng);
+        check(await reloadedDedup.SaveAsync(new("Image", "SnippingTool.exe", Image: png96)) is null, "touched legacy-DPI PNG suppresses matching 96-DPI capture");
+        await reloadedDedup.SaveAsync(new("Text", "notepad.exe", Text: "between"));
+        check(await reloadedDedup.SaveAsync(new("Image", "SnippingTool.exe", Image: png96)) is not null, "non-consecutive image after text is recorded again");
+    }
+    private static byte[] WithPngPhys(byte[] png, uint xPpm, uint yPpm)
+    {
+        // Insert a pHYs chunk right after IHDR (offset 8 + 4 + 4 + 13 + 4 = 33).
+        byte[] payload = new byte[9];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(0, 4), xPpm);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(4, 4), yPpm);
+        payload[8] = 1;
+        using var output = new MemoryStream();
+        output.Write(png, 0, 33);
+        WriteChunk(output, "pHYs"u8, payload);
+        output.Write(png, 33, png.Length - 33);
+        return output.ToArray();
+    }
+    private static byte[] SplitFirstIdat(byte[] png)
+    {
+        using var output = new MemoryStream();
+        output.Write(png, 0, 8);
+        int offset = 8;
+        bool split = false;
+        while (offset < png.Length)
+        {
+            int length = (int)System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(offset, 4));
+            var type = png.AsSpan(offset + 4, 4);
+            var payload = png.AsSpan(offset + 8, length);
+            if (!split && type.SequenceEqual("IDAT"u8) && length > 2)
+            {
+                WriteChunk(output, type, payload[..(length / 2)]);
+                WriteChunk(output, type, payload[(length / 2)..]);
+                split = true;
+            }
+            else output.Write(png, offset, 12 + length);
+            offset += 12 + length;
+        }
+        return output.ToArray();
+    }
+    private static void WriteChunk(Stream output, ReadOnlySpan<byte> type, ReadOnlySpan<byte> payload)
+    {
+        Span<byte> header = stackalloc byte[4];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(header, (uint)payload.Length);
+        output.Write(header);
+        output.Write(type);
+        output.Write(payload);
+        // Compute standard IEEE CRC-32 so constructed PNG chunks stay valid for decoders.
+        uint crc = 0xFFFFFFFFu;
+        foreach (byte b in type) crc = StepCrc(crc, b);
+        foreach (byte b in payload) crc = StepCrc(crc, b);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(header, crc ^ 0xFFFFFFFFu);
+        output.Write(header);
+    }
+    private static uint StepCrc(uint crc, byte b)
+    {
+        crc ^= b;
+        for (int i = 0; i < 8; i++) crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
+        return crc;
     }
 }
 

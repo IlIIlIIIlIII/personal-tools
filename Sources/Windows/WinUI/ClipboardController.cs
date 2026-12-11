@@ -9,12 +9,15 @@ namespace PersonalTools;
 internal sealed class ClipboardController : IAsyncDisposable
 {
     public const string OwnFormat = "PersonalTools.Clipboard.Origin";
+    private const int ClipboardCantOpen = unchecked((int)0x800401D0);
     private readonly DispatcherQueue dispatcher;
     private readonly CancellationTokenSource lifetime = new();
     private readonly HashSet<Task> captures = [];
     private ClipboardNative? native;
     private readonly ClipboardImageTagger tagger;
-    private uint generation, ownSequence;
+    private uint generation;
+    private uint? ownSequence;
+    private bool copying;
     public ClipboardStore Store { get; }
     public ClipboardSearch Search { get; }
     public event Action<string>? Status;
@@ -58,16 +61,69 @@ internal sealed class ClipboardController : IAsyncDisposable
     }
     private void OnChanged()
     {
-        if (lifetime.IsCancellationRequested || Store.Settings.Paused) return;
+        if (lifetime.IsCancellationRequested || Store.Settings.Paused || copying) return;
         // Our own copy for a paste: skip it without opening the clipboard, which would
         // race the target app's paste.
-        if (ClipboardNative.GetClipboardSequenceNumber() == ownSequence) return;
+        if (ownSequence is uint own && ClipboardNative.GetClipboardSequenceNumber() == own) return;
         var source = ClipboardNative.SourceApp();
         if (Store.Settings.ExcludedApps.Any(x => Path.GetFileNameWithoutExtension(x).Equals(Path.GetFileNameWithoutExtension(source), StringComparison.OrdinalIgnoreCase))) return;
         uint current = ++generation;
         var task = CaptureAsync(current, source, ClipboardNative.GetClipboardSequenceNumber(), ClipboardNative.SourcePath());
         captures.Add(task);
         _ = task.ContinueWith(_ => dispatcher.TryEnqueue(() => captures.Remove(task)), TaskScheduler.Default);
+    }
+    private static async Task<byte[]> EncodePngAsync(IRandomAccessStream input, long itemLimitBytes)
+    {
+        input.Seek(0);
+        var decoder = await BitmapDecoder.CreateAsync(input);
+        if ((long)decoder.OrientedPixelWidth * decoder.OrientedPixelHeight * 4 > itemLimitBytes) throw new IOException("이미지 저장 한도를 초과했습니다.");
+        using var bitmap = await decoder.GetSoftwareBitmapAsync(
+            BitmapPixelFormat.Bgra8,
+            BitmapAlphaMode.Straight,
+            new BitmapTransform(),
+            ExifOrientationMode.RespectExifOrientation,
+            ColorManagementMode.DoNotColorManage);
+        // Normalize DPI so the same image captured before and after Clipboard.Flush()
+        // (e.g. Snipping Tool's 144 DPI PNG vs flushed 96 DPI CF_DIB) hashes identically.
+        bitmap.DpiX = 96;
+        bitmap.DpiY = 96;
+        using var output = new InMemoryRandomAccessStream();
+        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, output);
+        encoder.SetSoftwareBitmap(bitmap); await encoder.FlushAsync();
+        if (output.Size > (ulong)itemLimitBytes) throw new IOException("이미지 저장 한도를 초과했습니다.");
+        output.Seek(0);
+        using var reader = new DataReader(output);
+        await reader.LoadAsync(checked((uint)output.Size));
+        var bytes = new byte[checked((int)output.Size)]; reader.ReadBytes(bytes);
+        return bytes;
+    }
+    internal static async Task<byte[]?> ReadImageAsync(DataPackageView data, long itemLimitBytes)
+    {
+        // Prefer raw PNG when present: after Clipboard.Flush(), DataPackageView.GetBitmapAsync()
+        // switches from the original PNG stream to CF_DIB (96 DPI, no alpha).
+        if (data.Contains("PNG"))
+        {
+            try
+            {
+                var raw = await data.GetDataAsync("PNG");
+                using var stream = raw switch
+                {
+                    IRandomAccessStream s => s,
+                    IRandomAccessStreamReference reference => await reference.OpenReadAsync(),
+                    _ => null
+                };
+                if (stream is not null) return await EncodePngAsync(stream, itemLimitBytes);
+            }
+            catch (IOException) { throw; }
+            catch (System.Runtime.InteropServices.COMException error) when (error.HResult == ClipboardCantOpen) { throw; }
+            catch (Exception) when (data.Contains(StandardDataFormats.Bitmap)) { /* Fall back to Bitmap if raw PNG cannot be read. */ }
+        }
+        if (data.Contains(StandardDataFormats.Bitmap))
+        {
+            using var input = await (await data.GetBitmapAsync()).OpenReadAsync();
+            return await EncodePngAsync(input, itemLimitBytes);
+        }
+        return null;
     }
     private async Task CaptureAsync(uint current, string source, uint sequence, string? sourcePath)
     {
@@ -88,21 +144,10 @@ internal sealed class ClipboardController : IAsyncDisposable
                         if (items.Any(x => x is not StorageFile)) throw new IOException("폴더 복사는 보관하지 않습니다. 파일을 선택해 주세요.");
                         capture = new("Files", source, Files: items.Select(x => x.Path).ToArray());
                     }
-                    else if (data.Contains(StandardDataFormats.Bitmap))
+                    else if (data.Contains("PNG") || data.Contains(StandardDataFormats.Bitmap))
                     {
-                        using var input = await (await data.GetBitmapAsync()).OpenReadAsync();
-                        var decoder = await BitmapDecoder.CreateAsync(input);
-                        if ((long)decoder.PixelWidth * decoder.PixelHeight * 4 > Store.Settings.ItemLimitBytes) throw new IOException("이미지 저장 한도를 초과했습니다.");
-                        using var bitmap = await decoder.GetSoftwareBitmapAsync();
-                        using var output = new InMemoryRandomAccessStream();
-                        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, output);
-                        encoder.SetSoftwareBitmap(bitmap); await encoder.FlushAsync();
-                        if (output.Size > (ulong)Store.Settings.ItemLimitBytes) throw new IOException("이미지 저장 한도를 초과했습니다.");
-                        output.Seek(0);
-                        using var reader = new DataReader(output);
-                        await reader.LoadAsync(checked((uint)output.Size));
-                        var bytes = new byte[checked((int)output.Size)]; reader.ReadBytes(bytes);
-                        capture = new("Image", source, Image: bytes);
+                        var bytes = await ReadImageAsync(data, Store.Settings.ItemLimitBytes);
+                        if (bytes is not null) capture = new("Image", source, Image: bytes);
                     }
                     else if (data.Contains(StandardDataFormats.Text)) capture = new("Text", source, Text: await data.GetTextAsync());
                     else if (data.Contains(StandardDataFormats.WebLink)) capture = new("Text", source, Text: (await data.GetWebLinkAsync()).AbsoluteUri);
@@ -134,8 +179,15 @@ internal sealed class ClipboardController : IAsyncDisposable
             foreach (var attachment in item.Attachments) files.Add(await StorageFile.GetFileFromPathAsync(Store.PayloadPath(item, attachment)));
             data.SetStorageItems(files, true);
         }
-        Clipboard.SetContent(data); Clipboard.Flush();
-        ownSequence = ClipboardNative.GetClipboardSequenceNumber();
+        copying = true;
+        try
+        {
+            Clipboard.SetContent(data);
+            ownSequence = ClipboardNative.GetClipboardSequenceNumber();
+            Clipboard.Flush();
+            ownSequence = ClipboardNative.GetClipboardSequenceNumber();
+        }
+        finally { copying = false; }
         // Reordering is secondary; a failed metadata write must not block the paste.
         try { await Store.TouchAsync(item); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Status?.Invoke("기록 순서를 갱신하지 못했습니다: " + e.Message); return; }
